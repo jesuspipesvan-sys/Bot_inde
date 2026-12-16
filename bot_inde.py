@@ -13,7 +13,7 @@ from bs4 import BeautifulSoup
 
 # --- CONFIGURACIÓN FINAL PARK INDE ---
 BOT_TOKEN = os.getenv(
-    "BOT_TOKEN", "8683769348:AAHfqc_ZRJj_tfALTGt3uMBDoiZeuoYK-OY"
+    "BOT_TOKEN", "8783664241:AAHrU94QzveO-Kn5BVra0AFINWgVnql6Rb8"
 ).strip()
 DOMAIN = "https://park.inde.com.mx"
 INERTIA_VERSION = os.getenv(
