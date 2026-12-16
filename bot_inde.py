@@ -11,7 +11,7 @@ from bs4 import BeautifulSoup
 
 # --- CONFIGURACIÓN FINAL PARK INDE ---
 BOT_TOKEN = os.getenv(
-    "BOT_TOKEN", "8432012403:AAF0OKJmceOgr4DIrbPZXMJGgZuSHU1KPec"
+    "BOT_TOKEN", "9254046783:AAHqk2QMNCHzw4AGF_EMcgVTDe1k8kkwMgM"
 )
 DOMAIN = "https://park.inde.com.mx"
 MAX_WORKERS = 5
