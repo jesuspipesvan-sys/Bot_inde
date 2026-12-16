@@ -1,6 +1,8 @@
 import logging
 import os
+import random
 import re
+import string
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import unquote
@@ -13,8 +15,6 @@ from bs4 import BeautifulSoup
 BOT_TOKEN = os.getenv(
     "BOT_TOKEN", "8683769348:AAHfqc_ZRJj_tfALTGt3uMBDoiZeuoYK-OY"
 ).strip()
-INDE_EMAIL = os.getenv("INDE_EMAIL", "").strip()
-INDE_PASSWORD = os.getenv("INDE_PASSWORD", "").strip()
 DOMAIN = "https://park.inde.com.mx"
 INERTIA_VERSION = os.getenv(
     "INERTIA_VERSION", "10635f61390c60da2f5d7fbf3a987f84"
@@ -82,7 +82,7 @@ class ParkINDEMassBot:
                 }
             )
             try:
-                s.get(f"{DOMAIN}/login", timeout=15)
+                s.get(f"{DOMAIN}/register", timeout=15)
             except Exception:
                 pass
             self.pool.append(
@@ -100,6 +100,19 @@ class ParkINDEMassBot:
         acc = self.pool.pop(0)
         acc["lastuse"] = time.time()
         return acc
+
+    def _gen_random_data(self):
+        chars = string.ascii_lowercase + string.digits
+        sufijo = "".join(random.choice(chars) for _ in range(9))
+        email = f"user_{sufijo}@gmail.com"
+        name = f"Usuario {random.randint(1000, 9999)}"
+        password = f"Pass#{random.randint(1000, 9999)}aB"
+        return {
+            "name": name,
+            "email": email,
+            "password": password,
+            "password_confirmation": password,
+        }
 
     def _get_xsrf_token(self, sesion):
         raw_cookie = sesion.cookies.get("XSRF-TOKEN", "")
@@ -153,51 +166,49 @@ class ParkINDEMassBot:
             return match_msg.group(1).strip()
         return limpio[:150]
 
-    def _login_sesion(self, sesion):
-        if not INDE_EMAIL or not INDE_PASSWORD:
-            logger.warning(
-                "Faltan INDE_EMAIL o INDE_PASSWORD en las variables de entorno."
-            )
-            return False
+    def _registrar_cuenta_gen(self, sesion):
+        resp_reg_page = sesion.get(f"{DOMAIN}/register", timeout=15)
+        csrf_form = self._extract_csrf_fallback(resp_reg_page.content)
+        xsrf_reg = self._get_xsrf_token(sesion)
 
-        resp_login_page = sesion.get(f"{DOMAIN}/login", timeout=15)
-        csrf_form = self._extract_csrf_fallback(resp_login_page.content)
-        xsrf_login = self._get_xsrf_token(sesion)
-
-        login_headers = self._build_laravel_headers(
-            sesion, referer=f"{DOMAIN}/login", inertia=True, accept_json=False
+        reg_headers = self._build_laravel_headers(
+            sesion, referer=f"{DOMAIN}/register", inertia=True, accept_json=False
         )
-        login_headers["Content-Type"] = "application/json"
-        if xsrf_login and "X-XSRF-TOKEN" not in login_headers:
-            login_headers["X-XSRF-TOKEN"] = xsrf_login
+        reg_headers["Content-Type"] = "application/json"
+        if xsrf_reg and "X-XSRF-TOKEN" not in reg_headers:
+            reg_headers["X-XSRF-TOKEN"] = xsrf_reg
 
-        login_payload = {
-            "email": INDE_EMAIL,
-            "password": INDE_PASSWORD,
+        datos_gen = self._gen_random_data()
+        payload_reg = {
+            "name": datos_gen["name"],
+            "email": datos_gen["email"],
+            "password": datos_gen["password"],
+            "password_confirmation": datos_gen["password_confirmation"],
         }
         if csrf_form:
-            login_payload["_token"] = csrf_form
+            payload_reg["_token"] = csrf_form
 
-        r_login = sesion.post(
-            f"{DOMAIN}/login",
-            json=login_payload,
-            headers=login_headers,
+        r_reg = sesion.post(
+            f"{DOMAIN}/register",
+            json=payload_reg,
+            headers=reg_headers,
             timeout=15,
             allow_redirects=True,
         )
         logger.info(
-            "POST /login -> status=%s url=%s body=%s",
-            r_login.status_code,
-            r_login.url,
-            r_login.text[:140].replace("\n", " "),
+            "POST /register (%s) -> status=%s url=%s body=%s",
+            datos_gen["email"],
+            r_reg.status_code,
+            r_reg.url,
+            r_reg.text[:140].replace("\n", " "),
         )
         if (
-            r_login.status_code >= 400
-            or "Auth\\/Login" in r_login.text
-            or '"component":"Auth/Login"' in r_login.text
+            r_reg.status_code >= 400
+            or "Auth\\/Register" in r_reg.text
+            or '"component":"Auth/Register"' in r_reg.text
         ):
-            return False
-        return True
+            return False, self._limpiar_mensaje_respuesta(r_reg.text)
+        return True, ""
 
     def charge_card_via_web_flow(self, carta, mes, ano, cvv, importe=50):
         acct = self._next_acct()
@@ -220,13 +231,14 @@ class ParkINDEMassBot:
         rep_msg = ""
 
         try:
-            # 1. Iniciar sesión en Laravel/Jetstream
-            logged_in = self._login_sesion(sesion)
-            if not logged_in:
+            # 1. Crear cuenta nueva automáticamente ("gen") en Laravel/Jetstream
+            registrado, err_reg = self._registrar_cuenta_gen(sesion)
+            if not registrado:
                 status = "failed"
                 rep_msg = (
-                    "No se pudo iniciar sesión (verifica INDE_EMAIL/INDE_PASSWORD "
-                    "o revisa si redirigió a Auth/Login)."
+                    f"Falló registro gen: {err_reg}"
+                    if err_reg
+                    else "Falló el registro automático de cuenta."
                 )
             else:
                 # 2. Refrescar /balance y obtener cookie XSRF-TOKEN vigente
