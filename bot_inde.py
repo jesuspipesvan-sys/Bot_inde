@@ -1,5 +1,5 @@
-import json
 import logging
+import os
 import random
 import string
 import time
@@ -10,7 +10,9 @@ import telebot
 from bs4 import BeautifulSoup
 
 # --- CONFIGURACIÓN FINAL PARK INDE ---
-BOT_TOKEN = "8432012403:AAF0OKJmceOgr4DIrbPZXMJGgZuSHU1KPec"
+BOT_TOKEN = os.getenv(
+    "BOT_TOKEN", "8432012403:AAF0OKJmceOgr4DIrbPZXMJGgZuSHU1KPec"
+)
 DOMAIN = "https://park.inde.com.mx"
 MAX_WORKERS = 5
 
@@ -92,7 +94,10 @@ class ParkINDEMassBot:
             }
 
             sesion.post(
-                f"{DOMAIN}/auth/login", data=payload_login, headers=cab_login, timeout=15
+                f"{DOMAIN}/auth/login",
+                data=payload_login,
+                headers=cab_login,
+                timeout=15,
             )
 
             # 2. ASOCIAR TARJETA
@@ -323,5 +328,6 @@ def handle_doc(message):
         app_telebot.send_message(message.chat.id, output_text)
 
 
-# Definición final
-app_telebot.polling(none_stop=True)
+if __name__ == "__main__":
+    logger.info("Iniciando bot de Telegram...")
+    app_telebot.polling(none_stop=True, interval=0, timeout=20)
