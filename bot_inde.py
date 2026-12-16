@@ -112,6 +112,7 @@ class ParkINDEMassBot:
             "email": email,
             "password": password,
             "password_confirmation": password,
+            "terms": True,
         }
 
     def _get_xsrf_token(self, sesion):
@@ -184,6 +185,7 @@ class ParkINDEMassBot:
             "email": datos_gen["email"],
             "password": datos_gen["password"],
             "password_confirmation": datos_gen["password_confirmation"],
+            "terms": datos_gen["terms"],
         }
         if csrf_form:
             payload_reg["_token"] = csrf_form
