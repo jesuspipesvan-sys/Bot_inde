@@ -211,6 +211,7 @@ class ParkINDEMassBot:
 ################## LÓGICA EXTERNA PARA TELEGRAM ####################
 
 app_telebot = telebot.TeleBot(BOT_TOKEN)
+user_selected_amount = {}
 
 
 ###########################################
@@ -275,23 +276,15 @@ def handle_buttons(message):
         "💰 $200 MXN": 200,
     }
     selected_amount = amount_map.get(message.text, 50)
+    user_selected_amount[message.chat.id] = selected_amount
 
     app_telebot.send_message(
         message.chat.id,
         f"Mándame el archivo .txt o el texto con las tarjetas para cargar ${selected_amount} MXN.",
     )
-    app_telebot.next_step_handler(
-        message, lambda m: process_cards(m, selected_amount)
-    )
 
 
-def process_cards(message, amount):
-    content = message.text or ""
-    if message.document:
-        file_info = app_telebot.get_file(message.document.file_id)
-        downloaded_file = app_telebot.download_file(file_info.file_path)
-        content = downloaded_file.decode("utf-8", errors="ignore")
-
+def ejecutar_procesamiento(message, content, amount):
     app_telebot.send_message(
         message.chat.id,
         f"Procesando {len(content.splitlines())} tarjetas por ${amount} MXN... ⏳",
@@ -319,13 +312,17 @@ def handle_doc(message):
     downloaded_file = app_telebot.download_file(file_info.file_path)
     content = downloaded_file.decode("utf-8", errors="ignore")
 
-    app_telebot.send_message(message.chat.id, "Procesando... ⏳")
-    gestor_instancias_parking = ParkINDEMassBot()
-    results = gestor_instancias_parking.proc_arch(content, 50)
+    amount = user_selected_amount.pop(message.chat.id, 50)
+    ejecutar_procesamiento(message, content, amount)
 
-    for r in results:
-        output_text = construir_salida_grafica(r, r.get("origLine", ""))
-        app_telebot.send_message(message.chat.id, output_text)
+
+@app_telebot.message_handler(func=lambda msg: bool(msg.text))
+def handle_text_cards(message):
+    if message.chat.id not in user_selected_amount:
+        return
+
+    amount = user_selected_amount.pop(message.chat.id, 50)
+    ejecutar_procesamiento(message, message.text, amount)
 
 
 if __name__ == "__main__":
