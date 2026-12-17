@@ -1,542 +1,399 @@
-import logging
-import os
-import random
+import json
 import re
-import string
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-
+from typing import Any, Dict, List, Optional, Tuple
 import requests
-import telebot
-
-BOT_TOKEN = os.getenv(
-    "BOT_TOKEN", "8683769348:AAHfqc_ZRJj_tfALTGt3uMBDoiZeuoYK-OY"
-).strip()
-
-BASE_URL = "https://pandamovil.mx/api-proxy"
-STRIPE_API_BASE = "https://api.stripe.com/v1"
-STRIPE_PK_DEFAULT = os.getenv("STRIPE_PK", "").strip()
-MAX_WORKERS = 1
-MAX_INTENTOS_POR_TARJETA = 1
-
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
-)
-logger = logging.getLogger(__name__)
-
-BIN_PREFIXES = {
-    "557910": "BANCO SANTANDER MEXICO DEBIT 🇲🇽",
-    "520416": "BANCO SANTANDER MEXICO 🇲🇽",
-    "415231": "BBVA MEXICO DEBIT 🇲🇽",
-    "491566": "BBVA MEXICO CREDIT 🇲🇽",
-    "526794": "BANORTE MEXICO 🇲🇽",
-    "476696": "BANORTE MEXICO 🇲🇽",
-    "549113": "CITIBANAMEX MEXICO 🇲🇽",
-    "402762": "CITIBANAMEX MEXICO 🇲🇽",
-    "518534": "SCOTIABANK MEXICO 🇲🇽",
-    "449854": "HSBC MEXICO 🇲🇽",
-    "521052": "NU MEXICO CREDIT 🇲🇽",
-    "530691": "NU MEXICO CREDIT 🇲🇽",
-    "557907": "SPIN BY OXXO DEBIT 🇲🇽",
-}
 
 
-def detectar_banco_por_bin(tarjeta_raw):
-    digitos = re.sub(r"\D", "", str(tarjeta_raw or ""))
-    if len(digitos) < 6:
-        return "BANCO NO IDENTIFICADO 🇲🇽"
-    for longitud in (8, 6):
-        prefijo = digitos[:longitud]
-        if prefijo in BIN_PREFIXES:
-            return BIN_PREFIXES[prefijo]
-    if digitos.startswith("4"):
-        return "VISA CARD 🇲🇽"
-    if digitos[:2] in ("51", "52", "53", "54", "55") or (
-        len(digitos) >= 4 and 2221 <= int(digitos[:4]) <= 2720
-    ):
-        return "MASTERCARD 🇲🇽"
-    if digitos.startswith(("34", "37")):
-        return "AMERICAN EXPRESS 🇲🇽"
-    return "BANCO NO IDENTIFICADO 🇲🇽"
+class PandaMovilClient:
+    BASE_URL = "https://pandamovil.mx"
+    ORDERS_PATH = "/api-proxy/api/public/ecommerce/orders"
+    STRIPE_INIT_PATH = "/api-proxy/api/ecommerce/stripe/init"
+    CATALOG_TYPE_PATH = "/api-proxy/api/odoo/product/findbytype"
+    CATALOG_PLANS_PATH = "/api-proxy/api/public/ecommerce/plans"
 
-
-class PandamovilRunner:
-    def __init__(self, base_url=BASE_URL, stripe_pk=STRIPE_PK_DEFAULT, timeout=25):
-        self.base_url = base_url.rstrip("/")
-        self.stripe_pk = stripe_pk
+    def __init__(
+        self,
+        company_id: int = 1,
+        timeout: float = 25.0,
+        rate_limit_extra_seconds: int = 15,
+        min_rate_limit_wait: int = 60,
+        max_rate_limit_wait: int = 180,
+        max_retries: int = 2,
+        retry_backoff_seconds: float = 4.0,
+        proxy: Optional[str] = None,
+    ) -> None:
+        self.company_id = company_id
         self.timeout = timeout
+        self.rate_limit_extra_seconds = rate_limit_extra_seconds
+        self.min_rate_limit_wait = min_rate_limit_wait
+        self.max_rate_limit_wait = max_rate_limit_wait
+        self.max_retries = max_retries
+        self.retry_backoff_seconds = retry_backoff_seconds
 
-    def _panda_headers(self):
-        return {
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/plain, */*",
-            "Origin": "https://pandamovil.mx",
-            "Referer": "https://pandamovil.mx/tienda/?service=movil&porta=1",
-            "User-Agent": (
-                "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36"
-            ),
-        }
-
-    def _gen_cliente(self):
-        sufijo = "".join(
-            random.choice(string.ascii_lowercase + string.digits)
-            for _ in range(7)
+        self.session = requests.Session()
+        self.session.headers.update(
+            {
+                "Accept": "application/json, text/plain, */*",
+                "Content-Type": "application/json",
+                "Origin": self.BASE_URL,
+                "Referer": f"{self.BASE_URL}/tienda/",
+                "User-Agent": (
+                    "Mozilla/5.0 (Linux; Android 14; Mobile) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Mobile Safari/537.36"
+                ),
+                "odoocompanyid": str(self.company_id),
+                "platform": "web",
+            }
         )
-        return {
-            "name": f"Raul Gallardo {random.randint(100, 999)}",
-            "email": f"braulo_{sufijo}@gmail.com",
-            "phone": f"81{random.randint(10000000, 99999999)}",
-        }
 
-    def obtener_pk_stripe(self, session):
-        if self.stripe_pk:
-            return self.stripe_pk
-        r = session.get(
-            f"{self.base_url}/api/public/ecommerce/gateways",
-            params={"company_id": 1},
-            headers=self._panda_headers(),
-            timeout=self.timeout,
-        )
-        r.raise_for_status()
-        data = r.json()
-        gateways = data.get("gateways") if isinstance(data, dict) else data
-        if isinstance(gateways, list):
-            for gw in gateways:
-                if str(gw.get("key", "")).lower() == "stripe":
-                    for k in ("publishable_key", "public_key", "pk", "key_public"):
-                        if gw.get(k):
-                            self.stripe_pk = gw[k]
-                            return self.stripe_pk
-                    creds = gw.get("credentials") or gw.get("config") or {}
-                    if isinstance(creds, dict):
-                        for k in ("publishable_key", "public_key", "pk"):
-                            if creds.get(k):
-                                self.stripe_pk = creds[k]
-                                return self.stripe_pk
-        return ""
+        if proxy:
+            self.session.proxies.update({"http": proxy, "https": proxy})
 
-    def crear_payment_method_stripe(self, pk, carta, mes, ano, cvv, cliente):
-        num_limpio = re.sub(r"\D", "", str(carta or ""))
-        exp_month = str(int(str(mes or "1").strip()))
-        ano_str = re.sub(r"\D", "", str(ano or ""))
-        exp_year = f"20{ano_str[-2:]}" if len(ano_str) == 2 else ano_str[:4]
-        cvc_limpio = str(cvv or "").strip()
+        self._catalog_cache: Optional[List[Dict[str, Any]]] = None
+        self._catalog_ts: float = 0.0
+        self._cache_ttl: float = 300.0  # 5 minutos
 
-        form_data = {
-            "type": "card",
-            "card[number]": num_limpio,
-            "card[exp_month]": exp_month,
-            "card[exp_year]": exp_year,
-            "card[cvc]": cvc_limpio,
-            "billing_details[name]": cliente["name"],
-            "billing_details[email]": cliente["email"],
-            "billing_details[phone]": cliente["phone"],
-            "key": pk,
-        }
-        headers = {
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Accept": "application/json",
-            "Origin": "https://js.stripe.com",
-            "Referer": "https://js.stripe.com/",
-            "User-Agent": (
-                "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36"
-            ),
-        }
-        r = requests.post(
-            f"{STRIPE_API_BASE}/payment_methods",
-            data=form_data,
-            headers=headers,
-            timeout=self.timeout,
-        )
-        return r.status_code, r.json() if r.content else {}
+    def _url(self, path: str) -> str:
+        return f"{self.BASE_URL}{path}"
 
-    def confirmar_payment_intent_stripe(self, pi_id, client_secret, pm_id, pk):
-        form_data = {
-            "payment_method": pm_id,
-            "client_secret": client_secret,
-            "return_url": "https://pandamovil.mx/tienda/?service=movil&porta=1",
-            "key": pk,
-        }
-        headers = {
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Accept": "application/json",
-            "Origin": "https://js.stripe.com",
-            "Referer": "https://js.stripe.com/",
-            "User-Agent": (
-                "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36"
-            ),
-        }
-        r = requests.post(
-            f"{STRIPE_API_BASE}/payment_intents/{pi_id}/confirm",
-            data=form_data,
-            headers=headers,
-            timeout=self.timeout,
-        )
-        return r.status_code, r.json() if r.content else {}
-
-    def notificar_orden_pandamovil(self, session, order_uuid, pi_id, pm_id, pi_status):
-        payload = {
-            "order_uuid": order_uuid,
-            "payment_intent_id": pi_id,
-            "payment_method_id": pm_id,
-            "status": pi_status,
-        }
-        for ruta in (
-            "/api/ecommerce/stripe/confirm",
-            f"/api/public/ecommerce/orders/{order_uuid}/confirm",
-        ):
-            try:
-                resp = session.post(
-                    f"{self.base_url}{ruta}",
-                    json=payload,
-                    headers=self._panda_headers(),
-                    timeout=self.timeout,
-                )
-                if resp.status_code in (200, 201):
-                    return resp.json() if resp.content else {"ok": True}
-            except Exception:
-                pass
-        return None
-
-    def procesar_tarjeta(
-        self, carta, mes, ano, cvv, offer_id=86, quantity=1, sim_type="esim", modo="charge"
-    ):
-        banco = detectar_banco_por_bin(carta)
-        ini = time.time()
-        session = requests.Session()
-        total_estimado = 149 * quantity
-
+    @staticmethod
+    def _parse_payload(resp: requests.Response) -> Any:
         try:
-            cliente = self._gen_cliente()
+            return resp.json()
+        except ValueError:
+            return {"raw_text": resp.text}
 
-            order_payload = {
-                "company_id": 1,
-                "source": "tienda-web",
-                "payment_method": "stripe",
-                "customer_name": cliente["name"],
-                "customer_email": cliente["email"],
-                "customer_phone": cliente["phone"],
-                "customer": cliente,
-                "items": [
-                    {
-                        "offer_id": offer_id,
-                        "quantity": quantity,
-                        "sim_type": sim_type,
-                        "include_device": False,
-                    }
-                ],
-            }
-            r_order = session.post(
-                f"{self.base_url}/api/public/ecommerce/orders",
-                json=order_payload,
-                headers=self._panda_headers(),
+    def _compute_rate_limit_wait(self, message: str, resp: requests.Response) -> int:
+        # Busca números en mensajes como "Espera 53 segundos y vuelve a intentar."
+        match = re.search(r"(\d+)\s*seg", message, flags=re.IGNORECASE)
+        base_wait = int(match.group(1)) if match else 0
+
+        if base_wait <= 0:
+            retry_after = resp.headers.get("Retry-After")
+            if retry_after and retry_after.isdigit():
+                base_wait = int(retry_after)
+
+        if base_wait <= 0:
+            base_wait = self.min_rate_limit_wait
+
+        wait_seconds = base_wait + self.rate_limit_extra_seconds
+        wait_seconds = max(wait_seconds, self.min_rate_limit_wait)
+        wait_seconds = min(wait_seconds, self.max_rate_limit_wait)
+        return wait_seconds
+
+    def get_catalog(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        now = time.time()
+        if (
+            not force_refresh
+            and self._catalog_cache is not None
+            and (now - self._catalog_ts) < self._cache_ttl
+        ):
+            return self._catalog_cache
+
+        items: List[Dict[str, Any]] = []
+
+        # 1) Catálogo por tipo (Movilidad / Panda)
+        try:
+            r1 = self.session.get(
+                self._url(self.CATALOG_TYPE_PATH),
+                params={"type": "Movilidad", "family_type": "Panda"},
                 timeout=self.timeout,
             )
-            order_data = r_order.json() if r_order.content else {}
+            if r1.ok:
+                d1 = self._parse_payload(r1)
+                if isinstance(d1, list):
+                    for entry in d1:
+                        if isinstance(entry, dict):
+                            if "id" in entry:
+                                items.append(entry)
+                            for group_key in ("products", "plans", "offers", "items"):
+                                if isinstance(entry.get(group_key), list):
+                                    items.extend(entry[group_key])
+                elif isinstance(d1, dict):
+                    for group_key in ("products", "plans", "offers", "items", "data"):
+                        if isinstance(d1.get(group_key), list):
+                            items.extend(d1[group_key])
+        except requests.RequestException:
+            pass
 
-            if r_order.status_code not in (200, 201) or not isinstance(order_data, dict):
-                return {
-                    "estado_oper": "failed",
-                    "mensaje_servicio": f"HTTP {r_order.status_code} en /orders: {str(order_data)[:140]}",
-                    "tiempo_real_duran": f"{time.time() - ini:05.2f}",
-                    "monto": total_estimado,
-                    "modo": modo,
-                    "banco": banco,
-                    "intentos_usados": MAX_INTENTOS_POR_TARJETA,
-                }
-
-            order_id = order_data.get("order_id")
-            order_uuid = order_data.get("order_uuid")
-            total = order_data.get("total") or total_estimado
-
-            if not order_uuid:
-                return {
-                    "estado_oper": "failed",
-                    "mensaje_servicio": f"Orden {order_id} sin order_uuid.",
-                    "tiempo_real_duran": f"{time.time() - ini:05.2f}",
-                    "monto": total,
-                    "modo": modo,
-                    "banco": banco,
-                    "intentos_usados": MAX_INTENTOS_POR_TARJETA,
-                }
-
-            r_init = session.post(
-                f"{self.base_url}/api/ecommerce/stripe/init",
-                json={"order_uuid": order_uuid},
-                headers=self._panda_headers(),
+        # 2) Planes públicos e-commerce
+        try:
+            r2 = self.session.get(
+                self._url(self.CATALOG_PLANS_PATH),
+                params={"company_id": self.company_id},
                 timeout=self.timeout,
             )
-            init_data = r_init.json() if r_init.content else {}
-            if r_init.status_code not in (200, 201) or not isinstance(init_data, dict):
-                return {
-                    "estado_oper": "failed",
-                    "mensaje_servicio": f"HTTP {r_init.status_code} en /stripe/init: {str(init_data)[:140]}",
-                    "tiempo_real_duran": f"{time.time() - ini:05.2f}",
-                    "monto": total,
-                    "modo": modo,
-                    "banco": banco,
-                    "intentos_usados": MAX_INTENTOS_POR_TARJETA,
-                }
+            if r2.ok:
+                d2 = self._parse_payload(r2)
+                if isinstance(d2, list):
+                    items.extend([x for x in d2 if isinstance(x, dict)])
+                elif isinstance(d2, dict):
+                    for group_key in ("plans", "offers", "products", "items", "data"):
+                        if isinstance(d2.get(group_key), list):
+                            items.extend(d2[group_key])
+        except requests.RequestException:
+            pass
 
-            client_secret = (
-                init_data.get("client_secret")
-                or init_data.get("clientSecret")
-                or (init_data.get("data") or {}).get("client_secret")
+        self._catalog_cache = items
+        self._catalog_ts = now
+        return items
+
+    def resolve_offer_id(
+        self,
+        preferred_offer_id: Optional[int] = None,
+        amount_mxn: float = 149.0,
+        sim_type: str = "esim",
+    ) -> Optional[int]:
+        catalog = self.get_catalog()
+        if not catalog:
+            return preferred_offer_id
+
+        available_ids = set()
+        matched_by_amount: List[int] = []
+
+        for item in catalog:
+            raw_id = item.get("id") or item.get("offer_id")
+            if raw_id is None:
+                continue
+            try:
+                oid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+
+            # Filtra explícitamente marcados como no disponibles si existe el campo
+            if item.get("available") is False or item.get("is_active") is False:
+                continue
+
+            available_ids.add(oid)
+
+            raw_price = (
+                item.get("total_price")
+                if item.get("total_price") is not None
+                else item.get("amount", item.get("price"))
             )
-            pk = (
-                init_data.get("publishable_key")
-                or init_data.get("public_key")
-                or self.obtener_pk_stripe(session)
-            )
+            try:
+                price = float(raw_price)
+            except (TypeError, ValueError):
+                continue
 
-            if not client_secret or "_secret_" not in client_secret:
-                return {
-                    "estado_oper": "failed",
-                    "mensaje_servicio": f"Sin client_secret en /stripe/init: {str(init_data)[:110]}",
-                    "tiempo_real_duran": f"{time.time() - ini:05.2f}",
-                    "monto": total,
-                    "modo": modo,
-                    "banco": banco,
-                    "intentos_usados": MAX_INTENTOS_POR_TARJETA,
-                }
+            if abs(price - float(amount_mxn)) < 0.01:
+                # Si el item especifica sim_type / tipo, respétalo cuando aplique
+                item_sim = str(item.get("sim_type") or "").lower()
+                if not item_sim or sim_type.lower() in item_sim:
+                    matched_by_amount.append(oid)
 
-            if not pk:
-                return {
-                    "estado_oper": "auth_live",
-                    "mensaje_servicio": f"Order #{order_id} init OK (falta pk_live para confirmar en Stripe).",
-                    "tiempo_real_duran": f"{time.time() - ini:05.2f}",
-                    "monto": total,
-                    "modo": modo,
-                    "banco": banco,
-                    "intentos_usados": MAX_INTENTOS_POR_TARJETA,
-                }
+        if preferred_offer_id is not None and preferred_offer_id in available_ids:
+            return preferred_offer_id
 
-            pi_id = client_secret.split("_secret_")[0]
+        if matched_by_amount:
+            return matched_by_amount[0]
 
-            st_pm, pm_data = self.crear_payment_method_stripe(
-                pk, carta, mes, ano, cvv, cliente
-            )
-            if st_pm != 200 or not pm_data.get("id"):
-                err_msg = (
-                    (pm_data.get("error") or {}).get("message")
-                    or str(pm_data)[:120]
-                )
-                return {
-                    "estado_oper": "failed",
-                    "mensaje_servicio": f"PM error: {err_msg}",
-                    "tiempo_real_duran": f"{time.time() - ini:05.2f}",
-                    "monto": total,
-                    "modo": modo,
-                    "banco": banco,
-                    "intentos_usados": MAX_INTENTOS_POR_TARJETA,
-                }
+        return preferred_offer_id
 
-            pm_id = pm_data["id"]
+    def create_order(
+        self,
+        customer_name: str,
+        customer_email: str,
+        customer_phone: str,
+        offer_id: Optional[int] = None,
+        amount_mxn: float = 149.0,
+        sim_type: str = "esim",
+        quantity: int = 1,
+        landing_path: str = "/tienda/",
+        source: str = "tienda-web",
+        include_device: bool = False,
+        wait_on_429: bool = True,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        resolved_offer_id = self.resolve_offer_id(
+            preferred_offer_id=offer_id,
+            amount_mxn=amount_mxn,
+            sim_type=sim_type,
+        )
 
-            st_cf, cf_data = self.confirmar_payment_intent_stripe(
-                pi_id, client_secret, pm_id, pk
-            )
-            pi_status = cf_data.get("status") or ""
-            err_obj = cf_data.get("error") or {}
-
-            if st_cf == 200 and pi_status == "succeeded":
-                self.notificar_orden_pandamovil(
-                    session, order_uuid, pi_id, pm_id, pi_status
-                )
-                estado_final = "charged_live"
-                msg_final = f"Orden #{order_id} pagada (PI {pi_id} · succeeded)."
-            elif st_cf == 200 and pi_status in (
-                "requires_action",
-                "processing",
-                "requires_capture",
-            ):
-                estado_final = "auth_live"
-                msg_final = f"PI {pi_id} estado={pi_status} (3DS/acción requerida)."
-            else:
-                estado_final = "failed"
-                msg_final = (
-                    err_obj.get("message")
-                    or err_obj.get("decline_code")
-                    or f"Estado={pi_status or st_cf}"
-                )
-
-            return {
-                "estado_oper": estado_final,
-                "mensaje_servicio": str(msg_final)[:150],
-                "tiempo_real_duran": f"{time.time() - ini:05.2f}",
-                "monto": total,
-                "modo": modo,
-                "banco": banco,
-                "intentos_usados": MAX_INTENTOS_POR_TARJETA,
+        if resolved_offer_id is None:
+            return False, {
+                "status": False,
+                "http_status": 404,
+                "message": f"No se encontró offer_id disponible para importe ${amount_mxn} MXN",
+                "errors": [],
             }
 
-        except Exception as ex:
-            logger.exception("Error en intento HTTP Pandamóvil")
-            return {
-                "estado_oper": "failed",
-                "mensaje_servicio": str(ex)[:150],
-                "tiempo_real_duran": f"{time.time() - ini:05.2f}",
-                "monto": total_estimado,
-                "modo": modo,
-                "banco": banco,
-                "intentos_usados": MAX_INTENTOS_POR_TARJETA,
-            }
-        finally:
-            session.close()
+        payload = {
+            "company_id": self.company_id,
+            "landing_path": landing_path,
+            "customer_name": customer_name,
+            "customer_email": customer_email,
+            "customer_phone": customer_phone,
+            "sim_type": sim_type,
+            "items": [
+                {
+                    "offer_id": resolved_offer_id,
+                    "product_type": "plan",
+                    "quantity": quantity,
+                    "sim_type": sim_type,
+                }
+            ],
+            "include_device": include_device,
+            "source": source,
+        }
 
-    def proc_arch(self, txt_cuerpo_raw, offer_id=86, quantity=1, sim_type="esim", modo="charge"):
-        respuestas = []
-        lineas = [
-            l.strip() for l in (txt_cuerpo_raw or "").splitlines() if l.strip()
-        ]
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-            futuros = {}
-            for linea in lineas:
-                partes = linea.split("|") if "|" in linea else linea.split(",")
-                if len(partes) < 4:
+        url = self._url(self.ORDERS_PATH)
+        attempt = 0
+
+        while True:
+            attempt += 1
+            try:
+                resp = self.session.post(url, json=payload, timeout=self.timeout)
+            except requests.RequestException as exc:
+                if attempt <= self.max_retries:
+                    time.sleep(self.retry_backoff_seconds * attempt)
                     continue
-                num, mes, ano, cvc = [p.strip() for p in partes[:4]]
-                fut = pool.submit(
-                    self.procesar_tarjeta,
-                    num,
-                    mes,
-                    ano,
-                    cvc,
-                    offer_id,
-                    quantity,
-                    sim_type,
-                    modo,
-                )
-                futuros[fut] = linea
-            for fut in as_completed(futuros):
-                res = fut.result()
-                res["origLine"] = futuros[fut]
-                respuestas.append(res)
-        return respuestas
+                return False, {
+                    "status": False,
+                    "http_status": None,
+                    "message": f"Error de red en /orders: {exc}",
+                    "errors": [],
+                }
 
+            data = self._parse_payload(resp)
+            message = data.get("message", "") if isinstance(data, dict) else str(data)
 
-user_selected_action = {}
-runner = PandamovilRunner(base_url=BASE_URL, stripe_pk=STRIPE_PK_DEFAULT)
-app_telebot = telebot.TeleBot(BOT_TOKEN)
+            # Éxito
+            if resp.status_code in (200, 201) and (
+                not isinstance(data, dict) or data.get("status", True) is not False
+            ):
+                result = data if isinstance(data, dict) else {"data": data}
+                result.setdefault("http_status", resp.status_code)
+                result.setdefault("resolved_offer_id", resolved_offer_id)
+                return True, result
 
+            # 404: Oferta no encontrada / no disponible -> abortar de inmediato
+            if resp.status_code == 404:
+                return False, {
+                    "status": False,
+                    "http_status": 404,
+                    "offer_id_tried": resolved_offer_id,
+                    "message": message or f"Oferta {resolved_offer_id} no encontrada o no disponible",
+                    "errors": data.get("errors", []) if isinstance(data, dict) else [],
+                }
 
-def construir_salida_grafica(detalles, etiqueta_origen):
-    modo = detalles.get("modo", "charge")
-    estado = detalles.get("estado_oper", "failed")
-    emoji = (
-        "🟢"
-        if estado == "charged_live"
-        else ("🟡" if estado == "auth_live" else "🔴")
-    )
-    status_text = (
-        "LIVE CHARGED"
-        if estado == "charged_live"
-        else (
-            "LIVE 3DS / ACTION"
-            if estado == "auth_live"
-            else ("AUTH FAILED" if modo == "auth" else "CHARGED FAILED")
+            # 429: Rate limit -> esperar tiempo ampliado y reintentar
+            if resp.status_code == 429:
+                wait_sec = self._compute_rate_limit_wait(message, resp)
+                if wait_on_429 and attempt <= self.max_retries:
+                    time.sleep(wait_sec)
+                    continue
+                return False, {
+                    "status": False,
+                    "http_status": 429,
+                    "waited_seconds": wait_sec,
+                    "message": message or f"Rate limit (429). Espera {wait_sec}s.",
+                    "errors": data.get("errors", []) if isinstance(data, dict) else [],
+                }
+
+            # 5xx: Error temporal del servidor -> reintentar con backoff
+            if resp.status_code >= 500 and attempt <= self.max_retries:
+                time.sleep(self.retry_backoff_seconds * attempt)
+                continue
+
+            return False, {
+                "status": False,
+                "http_status": resp.status_code,
+                "message": message or f"HTTP {resp.status_code} en /orders",
+                "errors": data.get("errors", []) if isinstance(data, dict) else [],
+            }
+
+    def init_stripe_payment(self, order_uuid: str) -> Tuple[bool, Dict[str, Any]]:
+        resp = self.session.post(
+            self._url(self.STRIPE_INIT_PATH),
+            json={"order_uuid": order_uuid},
+            timeout=self.timeout,
         )
+        data = self._parse_payload(resp)
+        if resp.ok and isinstance(data, dict):
+            return True, data
+        return False, {
+            "status": False,
+            "http_status": resp.status_code,
+            "message": data.get("message", f"HTTP {resp.status_code} en stripe/init")
+            if isinstance(data, dict)
+            else str(data),
+        }
+
+
+def format_result_box(
+    card: str,
+    amount_mxn: int,
+    gateway: str,
+    sim_type: str,
+    attempts: int,
+    elapsed_sec: float,
+    ok: bool,
+    detail: Dict[str, Any],
+) -> str:
+    header = "✅ TRANSACCIÓN · ORDER CREATED" if ok else "🔴 TRANSACCIÓN · CHARGED FAILED"
+    estado = "SUCCESS" if ok else "FAILED"
+    http_code = detail.get("http_status", "N/A")
+    msg = detail.get("message", "")
+    errs = detail.get("errors", [])
+    resp_str = f"HTTP {http_code} en /orders: {{'status': {ok}, 'message': '{msg}', 'errors': {errs}}}"
+
+    return (
+        f"{header}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"💳 Tarjeta: {card}\n"
+        f"💰 Importe: ${amount_mxn} MXN\n"
+        f"🏦 Banco: MASTERCARD 🇲🇽\n"
+        f"🌐 Gateway: {gateway} ({sim_type.upper()} · {attempts} intento{'s' if attempts != 1 else ''})\n"
+        f"⏰ Tiempo: {elapsed_sec:05.2f} s\n"
+        f"📡 Estado: {estado}\n"
+        f"📇 Respuesta: {resp_str}\n\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"   🗯 G.T.A THE FATHERBOT 🗯"
     )
-    importe_txt = f"${detalles.get('monto', 149)} MXN"
-    banco = detalles.get("banco") or detectar_banco_por_bin(etiqueta_origen)
-    msg = str(detalles.get("mensaje_servicio", "")).replace('"', "")
-    tiempo = detalles.get("tiempo_real_duran", "00.00")
-
-    return f"""{emoji} TRANSACCIÓN · {status_text}
-━━━━━━━━━━━━━━━━━━━━━━
-
-💳 Tarjeta: {etiqueta_origen}
-💰 Importe: {importe_txt}
-🏦 Banco: {banco}
-🌐 Gateway: PANDAMOVIL (eSIM · 1 intento)
-⏰ Tiempo: {tiempo} s
-📡 Estado: {estado.upper()}
-📇 Respuesta: {msg}
-
-━━━━━━━━━━━━━━━━━━━━━━
-   🗯 G.T.A THE FATHERBOT 🗯"""
-
-
-@app_telebot.message_handler(commands=["start"])
-def saludar_inicio(message):
-    markup = telebot.types.ReplyKeyboardMarkup(
-        resize_keyboard=True, row_width=2
-    )
-    markup.add(
-        telebot.types.KeyboardButton("📱 Full 30d x1 ($149)"),
-        telebot.types.KeyboardButton("📱 Full 30d x2 ($298)"),
-        telebot.types.KeyboardButton("⚡ Xpress x1 ($79)"),
-        telebot.types.KeyboardButton("🗓 Anual x1 ($1499)"),
-    )
-    app_telebot.reply_to(
-        message,
-        "Pandamóvil eSIM Runner (1 intento por tarjeta) — Selecciona una opción:",
-        reply_markup=markup,
-    )
-
-
-@app_telebot.message_handler(
-    func=lambda m: m.text
-    in [
-        "📱 Full 30d x1 ($149)",
-        "📱 Full 30d x2 ($298)",
-        "⚡ Xpress x1 ($79)",
-        "🗓 Anual x1 ($1499)",
-    ]
-)
-def manejar_botones(message):
-    mapa = {
-        "📱 Full 30d x1 ($149)": ("charge", 86, 1),
-        "📱 Full 30d x2 ($298)": ("charge", 86, 2),
-        "⚡ Xpress x1 ($79)": ("charge", 84, 1),
-        "🗓 Anual x1 ($1499)": ("charge", 90, 1),
-    }
-    modo, offer_id, qty = mapa[message.text]
-    user_selected_action[message.chat.id] = (modo, offer_id, qty)
-    app_telebot.send_message(
-        message.chat.id,
-        f"Mándame el archivo .txt o texto con tarjetas para comprar eSIM (offer_id={offer_id}, x{qty}, 1 intento por tarjeta).",
-    )
-
-
-def ejecutar_lote(message, contenido, modo, offer_id, qty):
-    lineas = [l for l in (contenido or "").splitlines() if l.strip()]
-    app_telebot.send_message(
-        message.chat.id,
-        f"Procesando {len(lineas)} tarjetas (eSIM · 1 intento por tarjeta)... ⚡",
-    )
-    resultados = runner.proc_arch(
-        contenido, offer_id=offer_id, quantity=qty, sim_type="esim", modo=modo
-    )
-    for res in resultados:
-        app_telebot.send_message(
-            message.chat.id,
-            construir_salida_grafica(res, res.get("origLine", "")),
-        )
-
-
-@app_telebot.message_handler(func=lambda m: m.document is not None)
-def manejar_doc(message):
-    info = app_telebot.get_file(message.document.file_id)
-    data = app_telebot.download_file(info.file_path)
-    contenido = data.decode("utf-8", errors="ignore")
-    modo, offer_id, qty = user_selected_action.pop(
-        message.chat.id, ("charge", 86, 1)
-    )
-    ejecutar_lote(message, contenido, modo, offer_id, qty)
-
-
-@app_telebot.message_handler(func=lambda m: bool(m.text))
-def manejar_texto(message):
-    if message.chat.id not in user_selected_action:
-        return
-    modo, offer_id, qty = user_selected_action.pop(message.chat.id)
-    ejecutar_lote(message, message.text, modo, offer_id, qty)
 
 
 if __name__ == "__main__":
-    app_telebot.remove_webhook()
-    app_telebot.polling(none_stop=True, interval=0, timeout=20)
+    client = PandaMovilClient(
+        company_id=1,
+        timeout=25.0,
+        rate_limit_extra_seconds=15,  # Suma 15s extra sobre el tiempo indicado en el 429
+        min_rate_limit_wait=65,       # Mínimo 65s de espera ante 429
+        max_rate_limit_wait=180,
+        max_retries=2,
+        # proxy="http://usuario:pass@geo.iproyal.com:12321",  # Opcional
+    )
+
+    card_sample = "5579209153222994|01|2030|178"
+    start = time.perf_counter()
+
+    # Evita pasar offer_id=84 (no disponible); pasa None para resolver por monto=149
+    # o especifica un offer_id válido del catálogo (ej. 86).
+    ok, info = client.create_order(
+        customer_name="Raul gallardo",
+        customer_email="braulo099xxx@gmail.com",
+        customer_phone="8113145888",
+        offer_id=None,
+        amount_mxn=149.0,
+        sim_type="esim",
+    )
+    elapsed = time.perf_counter() - start
+
+    print(
+        format_result_box(
+            card=card_sample,
+            amount_mxn=149,
+            gateway="PANDAMOVIL",
+            sim_type="esim",
+            attempts=1,
+            elapsed_sec=elapsed,
+            ok=ok,
+            detail=info,
+        )
+    )
+
+    if ok and info.get("order_uuid"):
+        stripe_ok, stripe_data = client.init_stripe_payment(info["order_uuid"])
+        print("Stripe init:", stripe_ok, json.dumps(stripe_data, ensure_ascii=False))
