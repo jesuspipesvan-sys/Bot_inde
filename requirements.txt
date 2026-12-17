@@ -1,3 +1,4 @@
-telebot
+playwright
+pyTelegramBotAPI
 requests
 beautifulsoup4
