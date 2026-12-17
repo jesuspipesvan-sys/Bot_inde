@@ -640,18 +640,44 @@ def ejecutar_lote(message, contenido, modo, amount):
             logger.warning("No se pudo enviar resultado al chat: %s", exc)
 
 
-@app_telebot.message_handler(func=lambda m: m.document is not None)
+@app_telebot.message_handler(content_types=["document"])
 def manejar_doc(message):
-    info = app_telebot.get_file(message.document.file_id)
-    data = app_telebot.download_file(info.file_path)
-    contenido = data.decode("utf-8", errors="ignore")
-    modo, amount = user_selected_action.pop(
-        message.chat.id, ("charge", 50)
-    )
-    ejecutar_lote(message, contenido, modo, amount)
+    try:
+        doc = message.document
+        if not doc:
+            return
+        file_info = app_telebot.get_file(doc.file_id)
+        file_bytes = app_telebot.download_file(file_info.file_path)
+        if isinstance(file_bytes, bytes):
+            contenido = file_bytes.decode("utf-8", errors="ignore")
+            if not contenido.strip():
+                contenido = file_bytes.decode("latin-1", errors="ignore")
+        else:
+            contenido = str(file_bytes or "")
+
+        if not contenido.strip():
+            app_telebot.send_message(
+                message.chat.id,
+                "El archivo enviado está vacío o no contiene texto legible.",
+            )
+            return
+
+        modo, amount = user_selected_action.pop(
+            message.chat.id, ("charge", 50)
+        )
+        ejecutar_lote(message, contenido, modo, amount)
+    except Exception as exc:
+        logger.exception("Error procesando documento en Telegram: %s", exc)
+        try:
+            app_telebot.send_message(
+                message.chat.id,
+                f"No se pudo leer el archivo: {str(exc)[:120]}",
+            )
+        except Exception:
+            pass
 
 
-@app_telebot.message_handler(func=lambda m: bool(m.text))
+@app_telebot.message_handler(content_types=["text"], func=lambda m: bool(m.text))
 def manejar_texto(message):
     if message.chat.id not in user_selected_action:
         return
