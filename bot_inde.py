@@ -91,12 +91,15 @@ def _xhr_headers(session, ua, referer=DOMAIN, extra=None):
     return h
 
 
-def _extraer_texto_util(texto_o_json):
+def _extraer_mensaje_real(texto_o_json):
+    """Extrae únicamente mensajes reales de API/validación/rechazo; ignora títulos genéricos de página."""
     if isinstance(texto_o_json, dict):
         for key in ("message", "error", "detail", "status_message"):
             val = texto_o_json.get(key)
             if isinstance(val, str) and val.strip():
-                return re.sub(r"\s+", " ", val).strip()[:160]
+                limpio = re.sub(r"\s+", " ", val).strip()
+                if limpio.lower() not in ("park inde", "redirecting...", "ok"):
+                    return limpio[:160]
         errs = texto_o_json.get("errors")
         if isinstance(errs, dict) and errs:
             partes = []
@@ -106,46 +109,46 @@ def _extraer_texto_util(texto_o_json):
                 else:
                     partes.append(f"{k}: {str(v)[:60]}")
             return " | ".join(partes)[:160]
-        return json.dumps(texto_o_json, ensure_ascii=False)[:160]
+        return ""
 
     raw = str(texto_o_json or "").strip()
     if not raw:
         return ""
     if raw.startswith("{"):
         try:
-            return _extraer_texto_util(json.loads(raw))
+            return _extraer_mensaje_real(json.loads(raw))
         except Exception:
             pass
 
-    # Si viene HTML, extraer título o texto legible sin etiquetas
-    title_match = re.search(r"<title[^>]*>(.*?)</title>", raw, flags=re.IGNORECASE | re.DOTALL)
     sin_tags = re.sub(r"<script[^>]*>.*?</script>", " ", raw, flags=re.IGNORECASE | re.DOTALL)
     sin_tags = re.sub(r"<style[^>]*>.*?</style>", " ", sin_tags, flags=re.IGNORECASE | re.DOTALL)
     sin_tags = re.sub(r"<[^>]+>", " ", sin_tags)
     limpio = re.sub(r"\s+", " ", sin_tags).strip()
 
-    for pista in (
+    for patron in (
+        r"(card was declined[^.;\n]{0,80})",
+        r"(your card[^.;\n]{0,90})",
         r"(declin\w*[^.;\n]{0,90})",
         r"(rechaz\w*[^.;\n]{0,90})",
-        r"(invalid\w*[^.;\n]{0,90})",
-        r"(insufficient\w*[^.;\n]{0,90})",
-        r"(fondos[^.;\n]{0,90})",
-        r"(error[^.;\n]{0,90})",
-        r"(card[^.;\n]{0,90})",
+        r"(insufficient funds[^.;\n]{0,80})",
+        r"(fondos insuficientes[^.;\n]{0,80})",
+        r"(invalid card[^.;\n]{0,80})",
+        r"(tarjeta invalida[^.;\n]{0,80})",
+        r"(expired card[^.;\n]{0,80})",
+        r"(incorrect cvc[^.;\n]{0,80})",
+        r"(payment failed[^.;\n]{0,80})",
+        r"(cargo fallido[^.;\n]{0,80})",
     ):
-        m = re.search(pista, limpio, flags=re.IGNORECASE)
-        if m and "redirecting to" not in m.group(1).lower():
-            return m.group(1).strip()[:160]
+        m = re.search(patron, limpio, flags=re.IGNORECASE)
+        if m:
+            txt = m.group(1).strip()
+            if txt.lower() != "park inde":
+                return txt[:160]
 
-    if limpio and not limpio.lower().startswith("redirecting to"):
-        return limpio[:160]
-    if title_match:
-        return re.sub(r"\s+", " ", title_match.group(1)).strip()[:160]
     return ""
 
 
 def _seguir_y_capturar(session, resp, ua, referer):
-    """Sigue redirecciones 302 para capturar el cuerpo real de destino y la ruta final."""
     loc = resp.headers.get("Location", "")
     final_url = resp.url
     body_text = resp.text or ""
@@ -176,13 +179,13 @@ def _seguir_y_capturar(session, resp, ua, referer):
         except Exception:
             break
 
-    detalle = _extraer_texto_util(body_text)
+    mensaje = _extraer_mensaje_real(body_text)
     return {
         "initial_status": resp.status_code,
         "location": loc,
         "final_status": status_final,
         "final_url": final_url,
-        "detalle": detalle,
+        "mensaje": mensaje,
         "body": body_text,
     }
 
@@ -330,13 +333,12 @@ class ParkingRunner:
             bal_post_am, pmid, n_methods = self._leer_wallet(session, ua)
 
             logger.info(
-                "%s /access-methods -> st=%s loc=%s final_st=%s pmid=%s det=%s",
+                "%s /access-methods -> st=%s loc=%s pmid=%s msg=%s",
                 tag,
                 am_info["initial_status"],
                 am_info["location"] or "-",
-                am_info["final_status"],
                 pmid,
-                am_info["detalle"] or "-",
+                am_info["mensaje"] or "-",
             )
 
             if modo == "auth" or int(amount or 0) == 0:
@@ -347,7 +349,7 @@ class ParkingRunner:
                         "mensaje_servicio": (
                             f"Método QR asociado (pmid={pmid}, total={n_methods})"
                             if pmid
-                            else (am_info["detalle"] or f"HTTP {am_info['initial_status']}")
+                            else (am_info["mensaje"] or f"HTTP {am_info['initial_status']}")
                         ),
                         "tiempo_real_duran": f"{time.time() - ini:05.2f}",
                         "monto": 0,
@@ -355,16 +357,16 @@ class ParkingRunner:
                         "banco": banco,
                         "intentos_usados": MAX_INTENTOS_POR_TARJETA,
                     }
+                msg_auth = am_info["mensaje"] or (
+                    f"Asociación no confirmada (HTTP {am_info['initial_status']}, sin pmid)"
+                )
                 es_rechazo = am_info["initial_status"] == 422 or any(
-                    w in (am_info["detalle"] or "").lower()
-                    for w in ("declin", "rechaz", "invalid", "error", "card")
+                    w in msg_auth.lower()
+                    for w in ("declin", "rechaz", "invalid", "expired", "incorrect")
                 )
                 return {
                     "estado_oper": "declined" if es_rechazo else "failed",
-                    "mensaje_servicio": (
-                        am_info["detalle"]
-                        or f"No se asoció método (HTTP {am_info['initial_status']} -> {am_info['location'] or 'sin Location'})"
-                    )[:150],
+                    "mensaje_servicio": msg_auth[:150],
                     "tiempo_real_duran": f"{time.time() - ini:05.2f}",
                     "monto": 0,
                     "modo": "auth",
@@ -396,21 +398,16 @@ class ParkingRunner:
                     session, r_charge, ua, f"{self.domain}/balance"
                 )
                 logger.info(
-                    "%s /balance -> st=%s loc=%s final_st=%s det=%s",
+                    "%s /balance -> st=%s loc=%s msg=%s",
                     tag,
                     ch_info["initial_status"],
                     ch_info["location"] or "-",
-                    ch_info["final_status"],
-                    ch_info["detalle"] or "-",
+                    ch_info["mensaje"] or "-",
                 )
 
                 if ch_info["initial_status"] == 429 and intentos <= 2:
                     espera = calcular_espera_429(ch_info["body"])
-                    logger.warning(
-                        "%s HTTP 429 en /balance; esperando %ss...",
-                        tag,
-                        espera,
-                    )
+                    logger.warning("%s HTTP 429 en /balance; esperando %ss...", tag, espera)
                     time.sleep(espera)
                     continue
 
@@ -418,16 +415,16 @@ class ParkingRunner:
 
             bal_despues, _, _ = self._leer_wallet(session, ua)
             delta_bal = bal_despues - max(bal_antes, bal_post_am)
-            det_lower = (ch_info["detalle"] or "").lower()
+            msg_real = ch_info["mensaje"]
+            msg_lower = msg_real.lower()
 
             if bal_despues >= float(amount) or delta_bal >= float(amount) - 0.01 or any(
-                w in det_lower for w in ("success", "exitoso", "succeeded", "aprobado")
+                w in msg_lower for w in ("success", "exitoso", "succeeded", "aprobado")
             ):
                 return {
                     "estado_oper": "charged_live",
                     "mensaje_servicio": (
-                        ch_info["detalle"]
-                        or f"Cargo confirmado ${amount} MXN (saldo: ${bal_despues:.2f})"
+                        msg_real or f"Cargo confirmado ${amount} MXN (saldo: ${bal_despues:.2f})"
                     )[:150],
                     "tiempo_real_duran": f"{time.time() - ini:05.2f}",
                     "monto": amount,
@@ -437,7 +434,7 @@ class ParkingRunner:
                 }
 
             if ch_info["initial_status"] == 422 or any(
-                w in det_lower
+                w in msg_lower
                 for w in (
                     "declin",
                     "rechaz",
@@ -451,8 +448,7 @@ class ParkingRunner:
                 return {
                     "estado_oper": "declined",
                     "mensaje_servicio": (
-                        ch_info["detalle"]
-                        or f"Rechazada en /balance (HTTP {ch_info['initial_status']})"
+                        msg_real or f"Rechazo de validación/tarjeta (HTTP {ch_info['initial_status']})"
                     )[:150],
                     "tiempo_real_duran": f"{time.time() - ini:05.2f}",
                     "monto": amount,
@@ -461,18 +457,18 @@ class ParkingRunner:
                     "intentos_usados": intentos,
                 }
 
-            # Diagnóstico real y claro de por qué no subió el saldo
-            if ch_info["detalle"]:
-                motivo_real = ch_info["detalle"]
+            # Motivo real sin nombres genéricos de marca
+            if msg_real:
+                motivo_real = msg_real
             elif not pmid:
                 motivo_real = (
-                    f"Sin pmid tras /access-methods (HTTP {am_info['initial_status']}"
+                    f"Sin método asociado tras /access-methods (HTTP {am_info['initial_status']}"
                     f"{' -> ' + am_info['location'] if am_info['location'] else ''})"
                 )
             elif ch_info["initial_status"] in (301, 302, 303, 307, 308):
-                dest = ch_info["location"] or ch_info["final_url"]
+                loc_limpio = ch_info["location"] or "redirección"
                 motivo_real = (
-                    f"Redirige {ch_info['initial_status']} a {dest} sin acreditar saldo (${bal_despues:.2f})"
+                    f"Redirige {ch_info['initial_status']} ({loc_limpio}) sin acreditar saldo (${bal_despues:.2f})"
                 )
             else:
                 motivo_real = (
