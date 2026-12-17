@@ -215,6 +215,9 @@ class PandamovilRunner:
                 "company_id": 1,
                 "source": "tienda-web",
                 "payment_method": "stripe",
+                "customer_name": cliente["name"],
+                "customer_email": cliente["email"],
+                "customer_phone": cliente["phone"],
                 "customer": cliente,
                 "items": [
                     {
@@ -235,7 +238,7 @@ class PandamovilRunner:
             if r_order.status_code not in (200, 201) or not isinstance(order_data, dict):
                 return {
                     "estado_oper": "failed",
-                    "mensaje_servicio": f"HTTP {r_order.status_code} en /orders: {str(order_data)[:120]}",
+                    "mensaje_servicio": f"HTTP {r_order.status_code} en /orders: {str(order_data)[:140]}",
                     "tiempo_real_duran": f"{time.time() - ini:05.2f}",
                     "monto": 149 * quantity,
                     "modo": modo,
@@ -267,7 +270,7 @@ class PandamovilRunner:
             if r_init.status_code not in (200, 201) or not isinstance(init_data, dict):
                 return {
                     "estado_oper": "failed",
-                    "mensaje_servicio": f"HTTP {r_init.status_code} en /stripe/init: {str(init_data)[:120]}",
+                    "mensaje_servicio": f"HTTP {r_init.status_code} en /stripe/init: {str(init_data)[:140]}",
                     "tiempo_real_duran": f"{time.time() - ini:05.2f}",
                     "monto": total,
                     "modo": modo,
