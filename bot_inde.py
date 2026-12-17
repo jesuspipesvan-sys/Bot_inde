@@ -357,9 +357,7 @@ class ParkingRunner:
                         "banco": banco,
                         "intentos_usados": MAX_INTENTOS_POR_TARJETA,
                     }
-                msg_auth = am_info["mensaje"] or (
-                    f"Asociación no confirmada (HTTP {am_info['initial_status']}, sin pmid)"
-                )
+                msg_auth = am_info["mensaje"] or "sin acreditar saldo"
                 es_rechazo = am_info["initial_status"] == 422 or any(
                     w in msg_auth.lower()
                     for w in ("declin", "rechaz", "invalid", "expired", "incorrect")
@@ -448,7 +446,7 @@ class ParkingRunner:
                 return {
                     "estado_oper": "declined",
                     "mensaje_servicio": (
-                        msg_real or f"Rechazo de validación/tarjeta (HTTP {ch_info['initial_status']})"
+                        msg_real or "sin acreditar saldo"
                     )[:150],
                     "tiempo_real_duran": f"{time.time() - ini:05.2f}",
                     "monto": amount,
@@ -457,23 +455,10 @@ class ParkingRunner:
                     "intentos_usados": intentos,
                 }
 
-            # Motivo real sin nombres genéricos de marca
             if msg_real:
                 motivo_real = msg_real
-            elif not pmid:
-                motivo_real = (
-                    f"Sin método asociado tras /access-methods (HTTP {am_info['initial_status']}"
-                    f"{' -> ' + am_info['location'] if am_info['location'] else ''})"
-                )
-            elif ch_info["initial_status"] in (301, 302, 303, 307, 308):
-                loc_limpio = ch_info["location"] or "redirección"
-                motivo_real = (
-                    f"Redirige {ch_info['initial_status']} ({loc_limpio}) sin acreditar saldo (${bal_despues:.2f})"
-                )
             else:
-                motivo_real = (
-                    f"HTTP {ch_info['initial_status']} sin cambio de saldo (${bal_despues:.2f})"
-                )
+                motivo_real = "sin acreditar saldo"
 
             return {
                 "estado_oper": "failed",
