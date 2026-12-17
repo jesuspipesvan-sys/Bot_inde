@@ -1,4 +1,2 @@
-playwright
-pyTelegramBotAPI
-requests
-beautifulsoup4
+pyTelegramBotAPI==4.23.0
+requests==2.32.3
