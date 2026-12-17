@@ -101,12 +101,18 @@ def _base_headers(session, ua, referer=DOMAIN, inertia=False, inertia_version=No
     return h
 
 
+def _limpiar_msg(texto):
+    limpio = re.sub(r"\s*\(?https?://\S+\)?", "", str(texto or ""))
+    limpio = re.sub(r"\s+", " ", limpio).strip(" .;")
+    return limpio
+
+
 def _extraer_mensaje_real(texto_o_json):
     if isinstance(texto_o_json, dict):
         for key in ("message", "error", "detail", "status_message"):
             val = texto_o_json.get(key)
             if isinstance(val, str) and val.strip():
-                limpio = re.sub(r"\s+", " ", val).strip()
+                limpio = _limpiar_msg(val)
                 if limpio.lower() not in ("park inde", "redirecting...", "ok", "csrf token mismatch."):
                     return limpio[:160]
         errs = texto_o_json.get("errors")
@@ -114,9 +120,9 @@ def _extraer_mensaje_real(texto_o_json):
             partes = []
             for k, v in list(errs.items())[:3]:
                 if isinstance(v, list) and v:
-                    partes.append(f"{k}: {str(v[0])[:60]}")
+                    partes.append(f"{k}: {_limpiar_msg(v[0])[:60]}")
                 else:
-                    partes.append(f"{k}: {str(v)[:60]}")
+                    partes.append(f"{k}: {_limpiar_msg(v)[:60]}")
             return " | ".join(partes)[:160]
         return ""
 
@@ -150,8 +156,8 @@ def _extraer_mensaje_real(texto_o_json):
     ):
         m = re.search(patron, limpio, flags=re.IGNORECASE)
         if m:
-            txt = m.group(1).strip()
-            if txt.lower() != "park inde":
+            txt = _limpiar_msg(m.group(1))
+            if txt and txt.lower() != "park inde":
                 return txt[:160]
 
     return ""
@@ -236,8 +242,8 @@ class ParkingRunner:
         headers = {
             "Content-Type": "application/x-www-form-urlencoded",
             "Accept": "application/json",
-            "Origin": "https://js.stripe.com",
-            "Referer": "https://js.stripe.com/",
+            "Origin": self.domain,
+            "Referer": f"{self.domain}/payment-method/create",
             "User-Agent": _UA_POOL[0],
         }
         r = requests.post(
@@ -365,7 +371,7 @@ class ParkingRunner:
             except Exception as e:
                 logger.warning("%s register error: %s\n%s", tag, e, traceback.format_exc())
 
-            # 2. LOGIN (refresca cookies y XSRF-TOKEN)
+            # 2. LOGIN
             try:
                 session.get(f"{self.domain}/login", headers={"User-Agent": ua}, timeout=15)
                 r_login = session.post(
@@ -382,7 +388,6 @@ class ParkingRunner:
             except Exception as e:
                 logger.warning("%s login error: %s", tag, e)
 
-            # Obtener pk_live desde /payment-method/create si no está definida
             pk = self.stripe_pk
             try:
                 r_create_pm = session.get(
@@ -399,7 +404,7 @@ class ParkingRunner:
             if not pk:
                 return {
                     "estado_oper": "failed",
-                    "mensaje_servicio": "No se encontró clave pública de Stripe (pk_live)",
+                    "mensaje_servicio": "sin acreditar saldo",
                     "tiempo_real_duran": f"{time.time() - ini:05.2f}",
                     "monto": amount,
                     "modo": modo,
@@ -415,7 +420,7 @@ class ParkingRunner:
             )
             if st_pm != 200 or not isinstance(pm_data, dict) or not pm_data.get("id"):
                 err_obj = pm_data.get("error") if isinstance(pm_data, dict) else {}
-                err_msg = (
+                err_msg = _limpiar_msg(
                     (err_obj or {}).get("message")
                     or (err_obj or {}).get("decline_code")
                     or "Tarjeta rechazada por pasarela"
@@ -425,7 +430,7 @@ class ParkingRunner:
                 )
                 return {
                     "estado_oper": "declined" if es_rechazo else "failed",
-                    "mensaje_servicio": str(err_msg)[:150],
+                    "mensaje_servicio": (err_msg or "sin acreditar saldo")[:150],
                     "tiempo_real_duran": f"{time.time() - ini:05.2f}",
                     "monto": amount,
                     "modo": modo,
@@ -479,7 +484,7 @@ class ParkingRunner:
                     "mensaje_servicio": (
                         f"Método asociado ({pmid_final})"
                         if asociado_ok
-                        else (pm_info["mensaje"] or "No se pudo asociar el método")
+                        else (pm_info["mensaje"] or "sin acreditar saldo")
                     )[:150],
                     "tiempo_real_duran": f"{time.time() - ini:05.2f}",
                     "monto": 0,
@@ -488,7 +493,7 @@ class ParkingRunner:
                     "intentos_usados": MAX_INTENTOS_POR_TARJETA,
                 }
 
-            # 4. CHARGE via POST /balance con payload real de Inertia
+            # 4. CHARGE via POST /balance
             charge_payload = {
                 "amount": int(amount),
                 "payment_method_id": pmid_final,
@@ -532,7 +537,7 @@ class ParkingRunner:
 
             bal_despues, _, _, _ = self._leer_inertia_y_wallet(session, ua)
             delta_bal = bal_despues - max(bal_antes, bal_post_pm)
-            msg_real = ch_info["mensaje"]
+            msg_real = _limpiar_msg(ch_info["mensaje"])
             msg_lower = msg_real.lower()
 
             if (
@@ -543,7 +548,7 @@ class ParkingRunner:
                 return {
                     "estado_oper": "charged_live",
                     "mensaje_servicio": (
-                        msg_real or f"Cargo confirmado ${amount} MXN (saldo: ${bal_despues:.2f})"
+                        msg_real or f"Cargo confirmado ${amount} MXN"
                     )[:150],
                     "tiempo_real_duran": f"{time.time() - ini:05.2f}",
                     "monto": amount,
@@ -566,7 +571,7 @@ class ParkingRunner:
             ):
                 return {
                     "estado_oper": "declined",
-                    "mensaje_servicio": (msg_real or "Tarjeta rechazada")[:150],
+                    "mensaje_servicio": (msg_real or "sin acreditar saldo")[:150],
                     "tiempo_real_duran": f"{time.time() - ini:05.2f}",
                     "monto": amount,
                     "modo": modo,
@@ -589,7 +594,7 @@ class ParkingRunner:
             logger.exception("%s Error en intento HTTP Parking", tag)
             return {
                 "estado_oper": "failed",
-                "mensaje_servicio": str(ex)[:150],
+                "mensaje_servicio": "sin acreditar saldo",
                 "tiempo_real_duran": f"{time.time() - ini:05.2f}",
                 "monto": amount,
                 "modo": modo,
@@ -786,7 +791,7 @@ def manejar_doc(message):
         try:
             app_telebot.send_message(
                 message.chat.id,
-                f"No se pudo leer el archivo: {str(exc)[:120]}",
+                "No se pudo leer el archivo.",
             )
         except Exception:
             pass
