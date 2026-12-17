@@ -12,16 +12,22 @@ class PandaMovilClient:
     CATALOG_TYPE_PATH = "/api-proxy/api/odoo/product/findbytype"
     CATALOG_PLANS_PATH = "/api-proxy/api/public/ecommerce/plans"
 
+    # Respaldo conocido del catálogo capturado para planes de $149 MXN
+    DEFAULT_FALLBACK_OFFERS: Dict[int, int] = {
+        149: 86,
+    }
+
     def __init__(
         self,
         company_id: int = 1,
         timeout: float = 25.0,
         rate_limit_extra_seconds: int = 15,
-        min_rate_limit_wait: int = 60,
+        min_rate_limit_wait: int = 65,
         max_rate_limit_wait: int = 180,
         max_retries: int = 2,
         retry_backoff_seconds: float = 4.0,
         proxy: Optional[str] = None,
+        debug_catalog: bool = False,
     ) -> None:
         self.company_id = company_id
         self.timeout = timeout
@@ -30,6 +36,7 @@ class PandaMovilClient:
         self.max_rate_limit_wait = max_rate_limit_wait
         self.max_retries = max_retries
         self.retry_backoff_seconds = retry_backoff_seconds
+        self.debug_catalog = debug_catalog
 
         self.session = requests.Session()
         self.session.headers.update(
@@ -53,7 +60,7 @@ class PandaMovilClient:
 
         self._catalog_cache: Optional[List[Dict[str, Any]]] = None
         self._catalog_ts: float = 0.0
-        self._cache_ttl: float = 300.0  # 5 minutos
+        self._cache_ttl: float = 300.0
 
     def _url(self, path: str) -> str:
         return f"{self.BASE_URL}{path}"
@@ -66,7 +73,6 @@ class PandaMovilClient:
             return {"raw_text": resp.text}
 
     def _compute_rate_limit_wait(self, message: str, resp: requests.Response) -> int:
-        # Busca números en mensajes como "Espera 53 segundos y vuelve a intentar."
         match = re.search(r"(\d+)\s*seg", message, flags=re.IGNORECASE)
         base_wait = int(match.group(1)) if match else 0
 
@@ -83,6 +89,21 @@ class PandaMovilClient:
         wait_seconds = min(wait_seconds, self.max_rate_limit_wait)
         return wait_seconds
 
+    def _collect_dicts_recursive(self, node: Any, out: List[Dict[str, Any]]) -> None:
+        if isinstance(node, list):
+            for elem in node:
+                self._collect_dicts_recursive(elem, out)
+        elif isinstance(node, dict):
+            has_id = any(k in node for k in ("id", "offer_id", "product_id"))
+            has_price = any(
+                k in node for k in ("total_price", "amount", "price", "unit_price", "precio")
+            )
+            if has_id or has_price:
+                out.append(node)
+            for val in node.values():
+                if isinstance(val, (list, dict)):
+                    self._collect_dicts_recursive(val, out)
+
     def get_catalog(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
         now = time.time()
         if (
@@ -94,103 +115,104 @@ class PandaMovilClient:
 
         items: List[Dict[str, Any]] = []
 
-        # 1) Catálogo por tipo (Movilidad / Panda)
-        try:
-            r1 = self.session.get(
-                self._url(self.CATALOG_TYPE_PATH),
-                params={"type": "Movilidad", "family_type": "Panda"},
-                timeout=self.timeout,
-            )
-            if r1.ok:
-                d1 = self._parse_payload(r1)
-                if isinstance(d1, list):
-                    for entry in d1:
-                        if isinstance(entry, dict):
-                            if "id" in entry:
-                                items.append(entry)
-                            for group_key in ("products", "plans", "offers", "items"):
-                                if isinstance(entry.get(group_key), list):
-                                    items.extend(entry[group_key])
-                elif isinstance(d1, dict):
-                    for group_key in ("products", "plans", "offers", "items", "data"):
-                        if isinstance(d1.get(group_key), list):
-                            items.extend(d1[group_key])
-        except requests.RequestException:
-            pass
+        endpoints: List[Tuple[str, Dict[str, Any]]] = [
+            (self.CATALOG_TYPE_PATH, {"type": "Movilidad", "family_type": "Panda"}),
+            (self.CATALOG_PLANS_PATH, {"company_id": self.company_id}),
+        ]
 
-        # 2) Planes públicos e-commerce
-        try:
-            r2 = self.session.get(
-                self._url(self.CATALOG_PLANS_PATH),
-                params={"company_id": self.company_id},
-                timeout=self.timeout,
-            )
-            if r2.ok:
-                d2 = self._parse_payload(r2)
-                if isinstance(d2, list):
-                    items.extend([x for x in d2 if isinstance(x, dict)])
-                elif isinstance(d2, dict):
-                    for group_key in ("plans", "offers", "products", "items", "data"):
-                        if isinstance(d2.get(group_key), list):
-                            items.extend(d2[group_key])
-        except requests.RequestException:
-            pass
+        for path, params in endpoints:
+            try:
+                resp = self.session.get(
+                    self._url(path),
+                    params=params,
+                    timeout=self.timeout,
+                )
+                if resp.ok:
+                    parsed = self._parse_payload(resp)
+                    self._collect_dicts_recursive(parsed, items)
+                    if self.debug_catalog:
+                        print(f"[DEBUG CATALOG] {path} -> {len(items)} nodos acumulados")
+            except requests.RequestException as exc:
+                if self.debug_catalog:
+                    print(f"[DEBUG CATALOG] Error en {path}: {exc}")
 
         self._catalog_cache = items
         self._catalog_ts = now
         return items
+
+    @staticmethod
+    def _extract_price(item: Dict[str, Any]) -> Optional[float]:
+        for key in ("total_price", "amount", "price", "unit_price", "precio"):
+            val = item.get(key)
+            if val is None or val == "":
+                continue
+            try:
+                cleaned = str(val).replace("$", "").replace(",", "").strip()
+                return float(cleaned)
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    @staticmethod
+    def _extract_offer_id(item: Dict[str, Any]) -> Optional[int]:
+        for key in ("offer_id", "id", "product_id"):
+            val = item.get(key)
+            if val is None or val == "":
+                continue
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                continue
+        return None
 
     def resolve_offer_id(
         self,
         preferred_offer_id: Optional[int] = None,
         amount_mxn: float = 149.0,
         sim_type: str = "esim",
-    ) -> Optional[int]:
+    ) -> int:
         catalog = self.get_catalog()
-        if not catalog:
-            return preferred_offer_id
-
         available_ids = set()
         matched_by_amount: List[int] = []
 
         for item in catalog:
-            raw_id = item.get("id") or item.get("offer_id")
-            if raw_id is None:
-                continue
-            try:
-                oid = int(raw_id)
-            except (TypeError, ValueError):
+            oid = self._extract_offer_id(item)
+            if oid is None:
                 continue
 
-            # Filtra explícitamente marcados como no disponibles si existe el campo
-            if item.get("available") is False or item.get("is_active") is False:
+            if item.get("available") is False or item.get("is_active") is False or item.get("active") is False:
                 continue
 
             available_ids.add(oid)
 
-            raw_price = (
-                item.get("total_price")
-                if item.get("total_price") is not None
-                else item.get("amount", item.get("price"))
-            )
-            try:
-                price = float(raw_price)
-            except (TypeError, ValueError):
-                continue
-
-            if abs(price - float(amount_mxn)) < 0.01:
-                # Si el item especifica sim_type / tipo, respétalo cuando aplique
-                item_sim = str(item.get("sim_type") or "").lower()
+            price = self._extract_price(item)
+            if price is not None and abs(price - float(amount_mxn)) < 0.05:
+                item_sim = str(item.get("sim_type") or item.get("tipo_sim") or "").lower()
                 if not item_sim or sim_type.lower() in item_sim:
                     matched_by_amount.append(oid)
 
-        if preferred_offer_id is not None and preferred_offer_id in available_ids:
-            return preferred_offer_id
+        if self.debug_catalog:
+            print(
+                f"[DEBUG RESOLVE] available_ids={sorted(available_ids)} "
+                f"matched_by_amount({amount_mxn})={matched_by_amount}"
+            )
+
+        if preferred_offer_id is not None and preferred_offer_id != 84:
+            if not available_ids or preferred_offer_id in available_ids:
+                return preferred_offer_id
 
         if matched_by_amount:
             return matched_by_amount[0]
 
-        return preferred_offer_id
+        fallback = self.DEFAULT_FALLBACK_OFFERS.get(int(round(amount_mxn)))
+        if fallback is not None:
+            return fallback
+
+        # Último recurso: si amount_mxn es 149, usar 86
+        if abs(float(amount_mxn) - 149.0) < 0.05:
+            return 86
+
+        return preferred_offer_id if preferred_offer_id is not None else 86
 
     def create_order(
         self,
@@ -211,14 +233,6 @@ class PandaMovilClient:
             amount_mxn=amount_mxn,
             sim_type=sim_type,
         )
-
-        if resolved_offer_id is None:
-            return False, {
-                "status": False,
-                "http_status": 404,
-                "message": f"No se encontró offer_id disponible para importe ${amount_mxn} MXN",
-                "errors": [],
-            }
 
         payload = {
             "company_id": self.company_id,
@@ -253,6 +267,7 @@ class PandaMovilClient:
                 return False, {
                     "status": False,
                     "http_status": None,
+                    "attempts": attempt,
                     "message": f"Error de red en /orders: {exc}",
                     "errors": [],
                 }
@@ -260,26 +275,25 @@ class PandaMovilClient:
             data = self._parse_payload(resp)
             message = data.get("message", "") if isinstance(data, dict) else str(data)
 
-            # Éxito
             if resp.status_code in (200, 201) and (
                 not isinstance(data, dict) or data.get("status", True) is not False
             ):
                 result = data if isinstance(data, dict) else {"data": data}
                 result.setdefault("http_status", resp.status_code)
-                result.setdefault("resolved_offer_id", resolved_offer_id)
+                result["attempts"] = attempt
+                result["resolved_offer_id"] = resolved_offer_id
                 return True, result
 
-            # 404: Oferta no encontrada / no disponible -> abortar de inmediato
             if resp.status_code == 404:
                 return False, {
                     "status": False,
                     "http_status": 404,
+                    "attempts": attempt,
                     "offer_id_tried": resolved_offer_id,
                     "message": message or f"Oferta {resolved_offer_id} no encontrada o no disponible",
                     "errors": data.get("errors", []) if isinstance(data, dict) else [],
                 }
 
-            # 429: Rate limit -> esperar tiempo ampliado y reintentar
             if resp.status_code == 429:
                 wait_sec = self._compute_rate_limit_wait(message, resp)
                 if wait_on_429 and attempt <= self.max_retries:
@@ -288,12 +302,12 @@ class PandaMovilClient:
                 return False, {
                     "status": False,
                     "http_status": 429,
+                    "attempts": attempt,
                     "waited_seconds": wait_sec,
                     "message": message or f"Rate limit (429). Espera {wait_sec}s.",
                     "errors": data.get("errors", []) if isinstance(data, dict) else [],
                 }
 
-            # 5xx: Error temporal del servidor -> reintentar con backoff
             if resp.status_code >= 500 and attempt <= self.max_retries:
                 time.sleep(self.retry_backoff_seconds * attempt)
                 continue
@@ -301,6 +315,7 @@ class PandaMovilClient:
             return False, {
                 "status": False,
                 "http_status": resp.status_code,
+                "attempts": attempt,
                 "message": message or f"HTTP {resp.status_code} en /orders",
                 "errors": data.get("errors", []) if isinstance(data, dict) else [],
             }
@@ -328,13 +343,13 @@ def format_result_box(
     amount_mxn: int,
     gateway: str,
     sim_type: str,
-    attempts: int,
     elapsed_sec: float,
     ok: bool,
     detail: Dict[str, Any],
 ) -> str:
     header = "✅ TRANSACCIÓN · ORDER CREATED" if ok else "🔴 TRANSACCIÓN · CHARGED FAILED"
     estado = "SUCCESS" if ok else "FAILED"
+    attempts = int(detail.get("attempts", 1))
     http_code = detail.get("http_status", "N/A")
     msg = detail.get("message", "")
     errs = detail.get("errors", [])
@@ -359,18 +374,17 @@ if __name__ == "__main__":
     client = PandaMovilClient(
         company_id=1,
         timeout=25.0,
-        rate_limit_extra_seconds=15,  # Suma 15s extra sobre el tiempo indicado en el 429
-        min_rate_limit_wait=65,       # Mínimo 65s de espera ante 429
+        rate_limit_extra_seconds=15,
+        min_rate_limit_wait=65,
         max_rate_limit_wait=180,
         max_retries=2,
-        # proxy="http://usuario:pass@geo.iproyal.com:12321",  # Opcional
+        debug_catalog=False,
+        # proxy="http://usuario:pass@geo.iproyal.com:12321",
     )
 
     card_sample = "5579209153222994|01|2030|178"
     start = time.perf_counter()
 
-    # Evita pasar offer_id=84 (no disponible); pasa None para resolver por monto=149
-    # o especifica un offer_id válido del catálogo (ej. 86).
     ok, info = client.create_order(
         customer_name="Raul gallardo",
         customer_email="braulo099xxx@gmail.com",
@@ -387,7 +401,6 @@ if __name__ == "__main__":
             amount_mxn=149,
             gateway="PANDAMOVIL",
             sim_type="esim",
-            attempts=1,
             elapsed_sec=elapsed,
             ok=ok,
             detail=info,
